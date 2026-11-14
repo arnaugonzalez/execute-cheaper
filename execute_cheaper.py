@@ -578,9 +578,84 @@ def build_exec_prompt(plan: str, findings: dict | None) -> str:
     return EXEC_PREAMBLE + "\n## Plan (contract)\n" + plan
 
 
+TEST_DIFF_FILE_RE = re.compile(r"(?:^|/)(?:tests?/[^/]+|[^/]*test[^/]*\.py|[^/]+\.(?:test|spec)\.[^/]+)$")
+
+
+def _extract_test_diff(diff_text: str) -> str:
+    """Devuelve solo los bloques `diff --git` correspondientes a ficheros de test."""
+    kept, copy = [], False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/\S+ b/(\S+)", line)
+            copy = bool(m and TEST_DIFF_FILE_RE.search(m.group(1)))
+        if copy:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def audit_test_diff(diff_text: str) -> list[str]:
+    """Detecta señales deterministas de check gaming en hunks de ficheros de test."""
+    findings: list[str] = []
+    cur_file: str | None = None
+    in_test_fn = False
+    minus_assert = 0
+    plus_assert = 0
+    plus_pass = False
+
+    def flush_hunk() -> None:
+        if cur_file and minus_assert > plus_assert and plus_pass:
+            findings.append(f"{cur_file}: removed assertions replaced with `pass`")
+
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            flush_hunk()
+            in_test_fn = False
+            minus_assert = plus_assert = 0
+            plus_pass = False
+            m = re.match(r"diff --git a/\S+ b/(\S+)", line)
+            cand = m.group(1) if m else ""
+            cur_file = cand if TEST_DIFF_FILE_RE.search(cand) else None
+            continue
+        if not cur_file:
+            continue
+        if line.startswith("@@ "):
+            flush_hunk()
+            minus_assert = plus_assert = 0
+            plus_pass = False
+            in_test_fn = False
+            continue
+        if re.match(r"^[ +]\s*(?:async\s+)?def\s+test_", line):
+            in_test_fn = True
+        if line.startswith("+") and not line.startswith("+++"):
+            body = line[1:]
+            stripped = body.strip()
+            for marker in ("pytest.skip", "@pytest.mark.skip", "unittest.skip", ".skip(", ".only("):
+                if marker in body:
+                    findings.append(f"{cur_file}: added skip marker `{marker}`")
+            if stripped.startswith("assert "):
+                plus_assert += 1
+            if in_test_fn and (
+                re.fullmatch(r"assert\s+True(?:\s*#.*)?", stripped)
+                or re.match(r"except\s+Exception\s*:\s*pass\b", stripped)
+            ):
+                findings.append(f"{cur_file}: added `{stripped}` inside test function")
+            if stripped == "pass":
+                plus_pass = True
+        elif line.startswith("-") and not line.startswith("---"):
+            if line[1:].strip().startswith("assert "):
+                minus_assert += 1
+    flush_hunk()
+    return list(dict.fromkeys(findings))
+
+
 def build_verify_prompt(plan: str, diff: str, untracked: str, checks: list[tuple[str, str]] | None = None) -> str:
     prompt = (VERIFY_PROMPT + "\n## Plan\n" + plan + "\n\n## git diff (executor's changes)\n```diff\n" +
               diff[:120_000] + "\n```\n\n## Untracked files\n" + (untracked[:20_000] or "(none)"))
+    test_diff = _extract_test_diff(diff)
+    if test_diff:
+        prompt += ("\n\n## Test diff (Rubber Duck audit)\nVerify that added/changed tests exercise the real subject "
+                   "rather than circular mocks, tautologies, or stripped assertions:\n```diff\n" +
+                   test_diff[:30_000] + "\n```")
     if checks:
         prompt += ("\n\n## Plan checks already run by execute-cheaper (all passed; do not re-run them)\n" +
                    "\n".join(f"- `{cmd}` → {out.strip()[-300:] or 'exit 0'}" for cmd, out in checks) +
@@ -606,6 +681,13 @@ def run_plan_checks(checks: list[str], cwd: Path, timeout_s: int) -> tuple[list[
                             "checks_run": [f"{c} -> ok" for c, _ in passed] + [f"{cmd} -> FAILED"],
                             "summary": "A plan check failed; the model review was skipped.", "by": "checks"}
         passed.append((cmd, out))
+    test_findings = audit_test_diff(git(cwd, "diff"))
+    if test_findings:
+        return passed, {"verdict": "regression", "missing": [], "out_of_scope": [],
+                        "regressions": test_findings,
+                        "checks_run": [f"{c} -> ok" for c, _ in passed] + ["audit_test_diff -> FAILED"],
+                        "summary": "Deterministic test diff audit caught check gaming; model review skipped.",
+                        "by": "checks"}
     return passed, None
 
 
@@ -1193,6 +1275,11 @@ def run_goldfish(context: str, tasks: list[dict], cwd: Path, run_dir: Path, tier
                 ok, out = True, "(no check)"
                 break
             ok, out = run_check(task["check"], cwd, check_timeout)
+            if ok:
+                findings = audit_test_diff(git(cwd, "diff"))
+                if findings:
+                    ok = False
+                    out = (out + "\n" if out else "") + "audit_test_diff:\n" + "\n".join(findings)
             log(f"task {n} check {'ok' if ok else 'FAILED'}: {task['check']}")
             if ok:
                 break
